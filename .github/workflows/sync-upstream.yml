@@ -1,0 +1,84 @@
+name: sync-upstream
+
+on:
+  schedule:
+    # 每天北京时间 10:00 检查上游 modbus-ai-studio 的新正式版
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定上游 tag（留空则自动取最新正式版，如 v3.2.3）'
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: '仅演练并输出差异与冲突决策，不提交到 main'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream updates into main
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        uses: actions/setup-go@0aaccfd150d50ccaeb8eb49d99699a79ab01feef # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install desktop build dependencies
+        if: github.event_name != 'workflow_dispatch' || inputs.dry_run == false
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev
+
+      - name: Three-way merge upstream changes
+        id: sync
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=""
+          if [ -n "${{ inputs.tag }}" ]; then args="$args --tag ${{ inputs.tag }}"; fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then args="$args --dry-run"; fi
+          python3 scripts/sync_upstream.py $args
+
+      - name: Verify merged tree
+        if: steps.sync.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          go build ./...
+          go test ./...
+          python3 scripts/check_docs.py
+
+      - name: Commit and push to main
+        if: steps.sync.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "JdjsModbus Sync"
+          git config user.email "sync@jdjs.local"
+          git add -A
+          git commit -m "chore: 合并上游 ${{ steps.sync.outputs.new_tag }} 更新 [skip ci]"
+          git push origin main
+          echo "已合并上游 ${{ steps.sync.outputs.new_tag }} 到 main" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verification failed notice
+        if: failure() && steps.sync.outputs.updated == 'true'
+        run: |
+          echo "::error::合并上游后构建/测试未通过，main 未被改动。请检查 Actions 日志中的冲突决策。" >> "$GITHUB_STEP_SUMMARY"
