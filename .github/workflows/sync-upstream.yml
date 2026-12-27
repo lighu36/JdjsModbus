@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: sync-upstream
@@ -67,18 +68,33 @@ jobs:
           go test ./...
           python3 scripts/check_docs.py
 
-      - name: Commit and push to main
+      - name: Open pull request for review
         if: steps.sync.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.sync.outputs.new_tag }}
         run: |
           set -euo pipefail
+          cp "$GITHUB_STEP_SUMMARY" /tmp/sync-report.md
+          branch="sync/upstream-${NEW_TAG}"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "分支 $branch 已存在，跳过重复创建；main 未被改动。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           git config user.name "JdjsModbus Sync"
           git config user.email "sync@jdjs.local"
+          git checkout -b "$branch"
           git add -A
-          git commit -m "chore: 合并上游 ${{ steps.sync.outputs.new_tag }} 更新 [skip ci]"
-          git push origin main
-          echo "已合并上游 ${{ steps.sync.outputs.new_tag }} 到 main" >> "$GITHUB_STEP_SUMMARY"
+          git commit -m "chore: 合并上游 ${NEW_TAG} 更新 [skip ci]"
+          git push origin "$branch"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "chore: 合并上游 ${NEW_TAG} 更新" \
+            --body-file /tmp/sync-report.md
+          echo "已创建待审 PR（分支 $branch），main 未被改动。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verification failed notice
         if: failure() && steps.sync.outputs.updated == 'true'
         run: |
-          echo "::error::合并上游后构建/测试未通过，main 未被改动。请检查 Actions 日志中的冲突决策。" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::合并上游后构建/测试未通过，未创建 PR，main 未被改动。请检查 Actions 日志中的冲突决策。" >> "$GITHUB_STEP_SUMMARY"
