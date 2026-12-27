@@ -1,0 +1,141 @@
+name: test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows x64 }
+          - { os: macos-15-intel, name: macOS Intel }
+          - { os: macos-15, name: macOS Apple Silicon }
+          - { os: ubuntu-latest, name: Linux x64 }
+          - { os: ubuntu-24.04-arm, name: Linux ARM64（Web 版、modbus-cli）, nocgo-only: true }
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Linux rendering dependencies
+        if: runner.os == 'Linux' && !matrix.nocgo-only
+        shell: bash
+        run: |
+          packages=(libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev fonts-noto-cjk)
+          sudo apt-get install -y "${packages[@]}" || (sudo apt-get update && sudo apt-get install -y "${packages[@]}")
+      - run: go vet ./...
+        if: '!matrix.nocgo-only'
+      - name: Web and CLI tests without cgo
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          pkgs=$(go list -deps ./cmd/modbus-web ./cmd/modbus-cli | grep '^jdjsModbus/')
+          go vet $pkgs
+          go test -vet=off -count=1 $pkgs
+      - name: Repeat diagnostics, read-only and request pairing tests
+        if: runner.os == 'Linux' && !matrix.nocgo-only
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=10 ./internal/diag/...
+          tests=(TestWorkbenchSnapshotAndMenu TestTrafficRequestRowsShowPairedResponseTiming TestReadOnlyPDU TestAILocalCheckUsesSelectedOffsetAndReadOnly)
+          pattern="^($(IFS='|'; echo "${tests[*]}"))$"
+          go test -race -count=10 -v ./internal/ui -run "$pattern" | tee "$RUNNER_TEMP/ui-race.log"
+          for test in "${tests[@]}"; do
+            test "$(grep -Fc -- "--- PASS: $test (" "$RUNNER_TEMP/ui-race.log")" = 10
+          done
+      - name: Core race tests and Intel UI tests
+        if: runner.os != 'Windows' && !matrix.nocgo-only
+        shell: bash
+        run: |
+          pkgs=$(go list ./... | grep -v '^jdjsModbus/internal/ui$')
+          go test -race -count=1 -timeout 25m $pkgs
+          if [ "$RUNNER_OS" = macOS ] && [ "$RUNNER_ARCH" = X64 ]; then
+            mkdir -p "$RUNNER_TEMP/snapshots"
+            export MODBUS_AI_SNAPSHOT="$RUNNER_TEMP/snapshots"
+            go test -vet=off -count=1 -timeout 25m ./internal/ui
+          fi
+      - name: Upload Intel macOS snapshots
+        if: always() && runner.os == 'macOS' && runner.arch == 'X64'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-snapshots-${{ runner.arch }}
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Windows tests and snapshots
+        if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\snapshots" | Out-Null
+          $env:MODBUS_AI_SNAPSHOT = "$env:RUNNER_TEMP\snapshots"
+          go test -vet=off -count=1 -timeout 25m ./...
+      - name: Upload Windows snapshots
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-snapshots
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Independent processes preserve Fyne global app isolation. All top-level
+  # tests are discovered dynamically and assigned to exactly one shard.
+  ui-shard:
+    name: UI (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.total }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: macOS Apple Silicon, shard: 1, total: 4 }
+          - { os: macos-15, name: macOS Apple Silicon, shard: 2, total: 4 }
+          - { os: macos-15, name: macOS Apple Silicon, shard: 3, total: 4 }
+          - { os: macos-15, name: macOS Apple Silicon, shard: 4, total: 4 }
+          - { os: ubuntu-latest, name: Linux x64, shard: 1, total: 2 }
+          - { os: ubuntu-latest, name: Linux x64, shard: 2, total: 2 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install Linux rendering dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          packages=(libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev fonts-noto-cjk)
+          sudo apt-get install -y "${packages[@]}" || (sudo apt-get update && sudo apt-get install -y "${packages[@]}")
+      - name: Run UI shard with race detector and screenshots
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/snapshots"
+          export MODBUS_AI_SNAPSHOT="$RUNNER_TEMP/snapshots"
+          bash build/test-ui-shard.sh "${{ matrix.shard }}" "${{ matrix.total }}"
+      - name: Upload UI screenshots and test manifest
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ui-snapshots-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>京电建设ModbusAI调试</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+<script src="field.js" defer></script>
+<script src="regsearch.js" defer></script>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="login-form">
+    <h1>京电建设ModbusAI调试</h1>
+    <p class="muted">Linux Web 版 · 请输入访问口令</p>
+    <input type="password" id="password" autocomplete="current-password" placeholder="访问口令" required>
+    <button type="submit" class="primary">登录</button>
+    <p id="login-error" class="error"></p>
+    <p class="muted small">口令在程序启动时打印在终端里，也保存在数据目录的 web-password 文件中。</p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M13.6 2 5 13h5.2L9.4 22 19 10.5h-5.3L13.6 2z"/></svg></span><span>京电建设ModbusAI调试</span><span class="ver" id="version"></span></div>
+    <div class="conn-wrap"><div class="conn-chip" id="conn-chip" role="button" tabindex="0"><span class="dot"></span><span id="conn-text">未连接</span></div></div>
+    <button id="pause-all" hidden>全部暂停</button>
+    <button id="logout" class="ghost">退出登录</button>
+  </header>
+
+  <section class="connbar" aria-label="连接配置">
+    <label>协议
+      <select id="c-mode">
+        <option value="tcp">Modbus TCP</option>
+        <option value="rtu-over-tcp">RTU over TCP</option>
+        <option value="ascii-over-tcp">ASCII over TCP</option>
+        <option value="rtu">Modbus RTU（串口）</option>
+        <option value="ascii">Modbus ASCII（串口）</option>
+      </select>
+    </label>
+    <label class="tcp-only">设备 IP / 主机名 <input id="c-target" placeholder="192.168.1.10" size="17" autocomplete="off" spellcheck="false"></label>
+    <label class="tcp-only">端口 <input id="c-network-port" class="num" type="text" inputmode="numeric" value="502" autocomplete="off"></label>
+    <label class="tcp-only check"><input type="checkbox" id="c-sim"> 内置模拟器</label>
+    <label class="serial-only">串口 <select id="c-port"></select></label>
+    <button class="serial-only ghost" id="c-refresh" title="重新列出本机串口">刷新串口</button>
+    <label class="serial-only">波特率
+      <select id="c-baud">
+        <option>1200</option><option>2400</option><option>4800</option><option selected>9600</option>
+        <option>19200</option><option>38400</option><option>57600</option><option>115200</option>
+      </select>
+    </label>
+    <label class="serial-only">数据位 <select id="c-databits"><option>8</option><option>7</option></select></label>
+    <label class="serial-only">校验 <select id="c-parity"><option value="N">无</option><option value="E">偶</option><option value="O">奇</option></select></label>
+    <label class="serial-only">停止位 <select id="c-stop"><option>1</option><option>2</option></select></label>
+    <label>超时 <input id="c-timeout" type="number" class="num" min="50" max="60000" step="50" value="1000"> ms</label>
+    <label class="tcp-only check"><input type="checkbox" id="c-strict-unit"> 严格 Unit ID</label>
+    <button id="connect" class="primary">连接</button>
+    <button id="disconnect">断开</button>
+    <button id="detect" class="tcp-only" title="依次尝试 Modbus TCP、RTU over TCP、ASCII over TCP">识别协议</button>
+    <button id="demo" class="ghost" title="连接内置换热站模拟器，读取表换成示例点表">换热站示例</button>
+    <span id="conn-msg" class="msg" role="status"></span>
+  </section>
+
+  <main>
+    <div class="tables-head">
+      <h1>读取窗口</h1>
+      <button id="add-table" class="primary">新建读取窗口</button>
+      <button id="import-points" title="CSV 或 xlsx：本程序的点表，或物联网平台导出的设备属性表">导入点表</button>
+      <input type="file" id="import-file" accept=".csv,.xlsx" hidden>
+      <button id="set-slave" class="ghost" hidden>改站号</button>
+      <span class="action-divider" aria-hidden="true"></span><span class="action-label">诊断工具</span>
+      <button id="probe" class="ghost diagnostic" title="找出一段地址或点表里哪些读得通、哪些是非法地址、哪些不响应">检测寄存器</button>
+      <a class="ghost diagnostic" href="workbench.html" target="_blank" rel="noopener">项目工作台</a>
+      <button id="field-open" class="ghost diagnostic" aria-haspopup="dialog">体检与导出</button>
+      <button id="probe-status" class="probe-status" hidden></button>
+      <button id="scan" class="ghost diagnostic" title="找出总线上在应答的站号（Slave ID）">搜索站号</button>
+      <button id="regsearch-open" class="ghost diagnostic" title="两阶段只读发现：先搜站号，再按分段或全量搜索寄存器并筛选可用/非0">搜索寄存器</button>
+      <button id="tables-layout" aria-controls="tables" aria-pressed="false" title="在宽屏上切换读取窗口的排列方式" hidden>单列显示</button>
+    </div>
+    <div id="tables-browser" class="tables-browser" hidden>
+      <input id="tables-search" type="search" aria-label="筛选读取窗口" placeholder="搜索名称、站号或地址" autocomplete="off">
+      <span id="tables-count" class="muted small" role="status"></span>
+      <div id="tables-pages" class="table-pages" role="group" aria-label="读取窗口分页">
+        <button id="tables-prev" type="button">上一页</button>
+        <span id="tables-page" class="small"></span>
+        <button id="tables-next" type="button">下一页</button>
+      </div>
+    </div>
+    <div id="tables" class="tables"></div>
+    <p id="tables-empty" class="empty" hidden>新建读取窗口以配置一段连续地址，或打开「换热站示例」查看多个窗口。</p>
+    <p id="tables-no-results" class="empty" hidden>没有匹配的读取窗口。</p>
+  </main>
+
+  <section class="dock" id="dock">
+    <div class="grip" id="grip" title="拖动调整高度"></div>
+    <nav class="tabs">
+      <button data-tab="packets" class="active">通信报文 <span class="count" id="packet-count"></span></button>
+      <button data-tab="logs">日志 <span class="count" id="log-count"></span></button>
+      <button data-tab="records">记录文件</button>
+      <button data-tab="probe">检测寄存器 <span class="count" id="probe-tab-badge"></span></button>
+      <span class="spacer"></span>
+      <button id="dock-toggle" class="ghost">收起</button>
+    </nav>
+    <div class="tab" id="tab-packets">
+      <div class="toolbar">
+        <label><input type="radio" name="packet-class" id="p-collect" checked>采集报文</label>
+        <label><input type="radio" name="packet-class" id="p-control">控制报文</label>
+        <select id="p-filter">
+          <option value="all">全部</option>
+          <option value="error">只看错误</option>
+          <option value="TX">只看发送</option>
+          <option value="RX">只看接收</option>
+        </select>
+        <input id="p-search" placeholder="查找字节，例如 01 03" size="20" autocomplete="off">
+        <label class="check"><input type="checkbox" id="p-hold"> 暂停滚动</label>
+        <button id="p-clear" class="ghost">清空显示</button>
+        <span class="muted small" id="p-stats"></span>
+      </div>
+      <div class="packets" id="packets"></div>
+    </div>
+    <div class="tab" id="tab-logs" hidden>
+      <div class="logs" id="logs"></div>
+    </div>
+    <div class="tab" id="tab-records" hidden>
+      <div class="toolbar">
+        <button id="r-refresh" class="ghost">刷新</button>
+        <span class="muted small" id="r-dir"></span>
+      </div>
+      <div class="records" id="records"></div>
+    </div>
+    <div class="tab" id="tab-probe" hidden>
+      <div class="probe-panel">
+        <form id="probe-form" class="toolbar probe-toolbar">
+          <label>检测方式
+            <select name="how">
+              <option value="auto">自动定位（批量读，异常段逐个定位）</option>
+              <option value="single">逐个寄存器</option>
+              <option value="quick">快速排查（批量读与单独读差异）</option>
+              <option value="points">按点表分段</option>
+              <option value="each">逐点独立验证（整段读与逐点单独读对照）</option>
+            </select>
+          </label>
+          <label>Slave ID <input name="slave" type="number" class="num probe-slave" min="1" max="255" value="1" required></label>
+          <label>功能码
+            <select name="function">
+              <option value="3">03 读保持寄存器（4x）</option>
+              <option value="4">04 读输入寄存器（3x）</option>
+              <option value="1">01 读线圈（0x）</option>
+              <option value="2">02 读离散输入（1x）</option>
+            </select>
+          </label>
+          <label class="range-only">起始地址 <input name="address" class="probe-addr" value="40001" autocomplete="off" title="支持 0、40001、4x0001、0x0010 等写法"></label>
+          <label class="range-only">数量 <input name="count" type="number" class="num" min="1" max="65536" value="100"></label>
+          <button type="submit" value="start" class="primary" id="probe-start">开始检测</button>
+          <button type="button" class="danger" id="probe-stop" hidden>停止</button>
+        </form>
+        <div class="probe-body">
+          <div class="probe-heading small" id="probe-title">检测寄存器</div>
+          <p class="muted small probe-explain" id="probe-explain"></p>
+          <p class="error probe-error" id="probe-error"></p>
+          <div id="probe-run" hidden>
+            <progress id="probe-bar" max="1" value="0"></progress>
+            <div class="small" id="probe-progress"></div>
+            <div class="muted small" id="probe-note"></div>
+          </div>
+          <div id="probe-result" hidden>
+            <div class="probe-result-actions">
+              <label class="small muted" id="probe-note-wrap">报告备注 <input id="probe-report-note" autocomplete="off" placeholder="例如 经 DTU 转发，设备 172.16.16.102:503"></label>
+              <button type="button" id="probe-report">下载检测报告</button>
+              <button type="button" id="probe-use" hidden>按可读范围新建读取表</button>
+            </div>
+            <div class="result">
+              <div class="verdict" id="probe-verdict"></div>
+              <pre class="probe-text" id="probe-text"></pre>
+            </div>
+            <div class="probe-fails" id="probe-fails"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<dialog id="table-dialog" aria-labelledby="table-title">
+  <form method="dialog" id="table-form">
+    <h3 id="table-title">新建读取窗口</h3>
+    <div class="fields">
+      <label>名称（可不填） <input name="name" autocomplete="off"></label>
+      <label>Slave ID <input name="slave" type="number" min="0" max="255" value="1" required></label>
+      <label>功能码
+        <select name="function">
+          <option value="3">03 读保持寄存器（4x）</option>
+          <option value="4">04 读输入寄存器（3x）</option>
+          <option value="1">01 读线圈（0x）</option>
+          <option value="2">02 读离散输入（1x）</option>
+        </select>
+      </label>
+      <label>起始地址 <input name="address" value="40001" required autocomplete="off" title="支持 0、40001、4x0001、0x0010 等写法"></label>
+      <label>数量 <input name="count" type="number" min="1" max="2000" value="10" required></label>
+      <label class="reg-only">数据类型 <select name="type" data-orders="order"></select></label>
+      <label class="reg-only">字节序 <select name="order"></select></label>
+      <label class="reg-only">倍率（工程值 = 原始值 × 倍率） <input name="scale" type="number" step="any" value="1"></label>
+      <label>读取间隔 ms <input name="intervalMs" type="number" min="100" max="3600000" step="100" value="1000" required aria-describedby="table-interval-help"></label>
+    </div>
+    <label class="reg-only"><input name="smartPoll" type="checkbox"> 智能轮询（非法地址时尝试分段，两个读数可能有时间差）</label>
+    <p class="muted small" id="table-interval-help">同一连接上的请求依次处理，配置间隔从本次读取结束后开始计算。</p>
+    <p class="muted small" id="table-points" hidden>这是点表读取表：每行一个点，类型和倍率按点表；这里只能改通信参数。</p>
+    <p class="error" id="table-error"></p>
+    <div class="buttons">
+      <button value="cancel" formnovalidate>取消</button>
+      <button value="save" class="primary" id="table-save">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="write-dialog">
+  <form method="dialog" id="write-form">
+    <h3>写入并回读验证</h3>
+    <div class="fields">
+      <label>Slave ID <input name="slave" type="number" min="0" max="255" value="1" required></label>
+      <label>写入对象
+        <select name="target">
+          <option value="register">保持寄存器（4x）</option>
+          <option value="coil">线圈（0x）</option>
+        </select>
+      </label>
+      <label>地址 <input name="address" value="40001" required autocomplete="off" title="寄存器里的位写成 40001#3"></label>
+      <label class="reg-only">数据类型 <select name="type"></select></label>
+      <label class="reg-only">字节序 <select name="order"></select></label>
+      <label class="reg-only">倍率 <input name="scale" type="number" step="any" value="1"></label>
+      <label>功能码 <select name="function"></select></label>
+      <label>写入值 <input name="value" required autocomplete="off"></label>
+    </div>
+    <p class="muted small">写入后在 0 ms、200 ms、1000 ms 回读，判断是否真正生效、是否被设备改回。</p>
+    <p class="muted small" id="write-bit-note" hidden>写的是寄存器里的一位：先读出整个寄存器，只改这一位，用 06 写回，回读只看这一位。读和写之间设备改了别的位会被覆盖。</p>
+    <p class="error" id="write-error"></p>
+    <div class="result" id="write-result" hidden></div>
+    <div class="buttons">
+      <button value="cancel" formnovalidate>关闭</button>
+      <button value="write" class="primary" id="write-go">写入</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="import-dialog">
+  <form method="dialog">
+    <h3>导入点表</h3>
+    <div class="result" id="import-result"></div>
+    <div class="buttons">
+      <button value="slave" id="import-slave">改站号</button>
+      <button value="ok" class="primary">好</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="slave-dialog">
+  <form method="dialog" id="slave-form">
+    <h3>修改站号</h3>
+    <div class="fields">
+      <label>范围 <select name="from"></select></label>
+      <label>新 Slave ID <input name="to" type="number" min="1" max="255" required></label>
+    </div>
+    <p class="muted small">改的是同一台设备的站号：读取表的地址、类型和点都不变。</p>
+    <p class="error" id="slave-error"></p>
+    <div class="buttons">
+      <button value="cancel" formnovalidate>取消</button>
+      <button value="save" class="primary">应用</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="scan-dialog">
+  <form method="dialog" id="scan-form">
+    <h3 id="scan-title">搜索站号</h3>
+    <div id="scan-setup">
+      <div class="fields">
+        <label>起始 Slave <input name="from" type="number" min="1" max="255" value="1" required></label>
+        <label>结束 Slave <input name="to" type="number" min="1" max="255" value="247" required></label>
+        <label>每次读取等待（ms） <input name="timeoutMs" type="number" min="20" max="10000" value="200" required></label>
+        <label>先读这个地址 <input name="address" autocomplete="off" placeholder="可不填，例如 40101" title="设备上肯定有的点，支持 40001、30001、4x0001、0x0010 等写法"></label>
+      </div>
+      <p class="muted small">每个站号依次读上面的地址、40001、30001、线圈 1，有一次应答就算找到：异常响应也说明设备在线，网关回的异常 0A、0B 不算。有的设备读到不存在的地址时不回话，所以要换几种读取。搜索期间读取表暂停，搜完马上恢复。</p>
+    </div>
+    <div id="scan-run" hidden>
+      <progress id="scan-bar" max="1" value="0"></progress>
+      <div class="small" id="scan-progress"></div>
+    </div>
+    <div class="scan-found" id="scan-found"></div>
+    <p class="small" id="scan-msg"></p>
+    <p class="error" id="scan-error"></p>
+    <div class="buttons">
+      <button value="close" formnovalidate id="scan-close">关闭</button>
+      <button type="button" id="scan-save" hidden>保存站号 JSON</button>
+      <button value="again" id="scan-again" hidden>再搜索</button>
+      <button value="stop" id="scan-stop" hidden>停止</button>
+      <button value="start" class="primary" id="scan-start">开始搜索</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="detect-dialog">
+  <form method="dialog">
+    <h3>识别协议</h3>
+    <div class="result" id="detect-result"></div>
+    <div class="buttons">
+      <button value="cancel">关闭</button>
+      <button value="use" class="primary" id="detect-use" hidden>使用识别出的协议</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="field" aria-labelledby="field-title">
+  <header class="field-bar">
+    <h3 id="field-title">体检与导出</h3>
+    <button id="field-close" class="ghost">关闭</button>
+  </header>
+  <div class="field-tabs" role="group" aria-label="功能">
+    <button data-field="health" aria-pressed="true">链路体检</button>
+    <button data-field="checklist" aria-pressed="false">现场点检</button>
+    <button data-field="export" aria-pressed="false">配置导出</button>
+  </div>
+  <div class="field-body">
+    <label id="field-scope" hidden>读取窗口 <select id="field-table"></select></label>
+    <section id="field-health">
+      <div class="field-bar">
+        <span class="muted">当前主连接会话 · 不额外发包</span>
+        <button id="health-refresh">刷新统计</button>
+      </div>
+      <div id="health-result"></div>
+    </section>
+    <section id="field-checklist" hidden>
+      <div class="field-bar">
+        <label><input id="check-zero" type="checkbox">零值预警</label>
+        <label><input id="check-stuck" type="checkbox">死值预警</label>
+        <button id="check-run" class="primary">重新点检</button>
+      </div>
+      <p class="muted">只读缓存。死值预警比较最近两次连续成功的轮询。报告含筛选前的全部点位。</p>
+      <div id="check-result" hidden>
+        <div class="field-bar">
+          <strong id="check-total"></strong>
+          <input id="check-search" type="search" placeholder="点名、窗口、站号或原因" aria-label="搜索点检结果">
+          <select id="check-filter" aria-label="按点检状态筛选">
+            <option value="">全部状态</option><option>失败</option><option>预警</option><option>通过</option>
+          </select>
+        </div>
+        <div id="check-grid" class="field-scroll"></div>
+        <div id="check-pages" class="field-bar" hidden>
+          <button id="check-prev">上一页</button><span id="check-page"></span><button id="check-next">下一页</button>
+        </div>
+        <p id="check-digest" class="small muted"></p>
+        <div class="field-bar">
+          <button id="check-snapshot">快照 JSON</button><span>下载报告</span><button data-report="html">HTML</button><button data-report="md">Markdown</button><button data-report="csv">CSV</button>
+        </div>
+      </div>
+    </section>
+    <section id="field-export" hidden>
+      <form id="export-form">
+        <div class="fields">
+          <label>目标平台<select id="export-target">
+            <option value="telegraf">Telegraf TOML</option>
+            <option value="viscada">viSCADA CSV</option>
+            <option value="nodered">Node-RED JSON</option>
+          </select></label>
+          <label>设备名<input id="export-device" value="modbus_device" maxlength="120"></label>
+          <label>目标站号<input id="export-slave" type="number" min="1" max="247" required></label>
+          <label>采集周期<input id="export-poll" value="10s" required maxlength="24"></label>
+          <label>目标模式<select id="export-mode" required>
+            <option value="">请选择</option><option value="tcp">TCP</option><option value="rtu">RTU 串口</option>
+          </select></label>
+          <label>目标地址<input id="export-address" required maxlength="300"></label>
+          <label>波特率<input id="export-baud" type="number" min="1" required></label>
+          <label>帧格式<input id="export-frame" placeholder="8N1" required maxlength="3"></label>
+        </div>
+        <div class="field-bar">
+          <button type="submit" class="primary">预检并生成</button>
+          <span class="muted" id="export-tip"></span>
+        </div>
+      </form>
+      <div id="export-result" hidden>
+        <strong id="export-summary"></strong>
+        <ul id="export-issues"></ul>
+        <pre id="export-preview" tabindex="0" aria-label="配置预览"></pre>
+        <div class="field-bar" id="export-actions">
+          <button id="export-map">字段映射 CSV</button><button id="export-copy">复制配置</button>
+          <button id="export-save" class="primary">保存配置</button>
+        </div>
+      </div>
+    </section>
+    <div role="status" id="field-message"></div>
+  </div>
+</dialog>
+
+<dialog id="regsearch-dialog" aria-labelledby="regsearch-title">
+  <header class="field-bar">
+    <h3 id="regsearch-title">搜索站号与寄存器（只读）</h3>
+    <button id="regsearch-close" class="ghost">关闭</button>
+  </header>
+  <div class="field-body">
+    <form id="regsearch-form">
+      <div class="fields">
+        <label class="check"><input id="rs-auto-slave" type="checkbox" checked> 先搜索站号（阶段 1）</label>
+        <label>起始站号 <input id="rs-from" type="number" min="1" max="255" value="1"></label>
+        <label>结束站号 <input id="rs-to" type="number" min="1" max="255" value="32"></label>
+        <label>指定站号（跳过阶段1） <input id="rs-slaves" value="1" placeholder="如 1,2,5"></label>
+        <label>范围模式
+          <select id="rs-mode">
+            <option value="segmented">分段搜索</option>
+            <option value="full">全量搜索（0–65535）</option>
+          </select>
+        </label>
+        <label>分段范围 <input id="rs-range" value="0:2000" placeholder="40001:200,41001:100"></label>
+        <label>全量策略
+          <select id="rs-strategy">
+            <option value="fast">快速跃迁（推荐）</option>
+            <option value="exact">精确全量（不漏点）</option>
+          </select>
+        </label>
+        <label>数据区/功能码 <input id="rs-areas" value="3,4" placeholder="1/2/3/4 或 4x,3x"></label>
+      </div>
+      <div class="field-bar rs-presets">
+        <span class="muted small">快捷范围：</span>
+        <button type="button" class="ghost" data-rs-preset="0:200">0:200</button>
+        <button type="button" class="ghost" data-rs-preset="0:2000">0:2000</button>
+        <button type="button" class="ghost" data-rs-preset="full">全量 0–65535</button>
+      </div>
+      <details class="rs-adv">
+        <summary>高级匹配与链路参数（数值 / Hex / 文本 / 批量 / 节流）</summary>
+        <div class="fields">
+          <label>阶段1试探地址（可选） <input id="rs-probe-addr" placeholder="如 40101"></label>
+          <label>目标数值（可选） <input id="rs-value" placeholder="如 23.5"></label>
+          <label>容差 <input id="rs-tol" type="number" step="any" min="0" value="0.05"></label>
+          <label class="check"><input id="rs-scales" type="checkbox"> 尝试常用倍率</label>
+          <label>Hex 字节（可选） <input id="rs-hex" placeholder="如 41700000"></label>
+          <label>ASCII 文本（可选） <input id="rs-needle" placeholder="如 SN123"></label>
+          <label>单批寄存器数 <input id="rs-chunk" type="number" min="1" max="125" value="120"></label>
+          <label>请求间隔 ms <input id="rs-delay" type="number" min="0" max="5000" value="0"></label>
+        </div>
+      </details>
+      <div class="field-bar">
+        <button id="rs-scan-slaves" type="button">仅搜站号</button>
+        <button id="rs-start" type="submit" class="primary">开始搜索</button>
+        <button id="rs-stop" type="button" hidden>停止</button>
+        <button id="rs-resume" type="button" disabled>断点续扫</button>
+        <button id="rs-quick-changed" type="button" disabled>立刻找变化点</button>
+        <select id="rs-delta" aria-label="二次筛选条件">
+          <option value="changed">变化了</option>
+          <option value="inc">增大</option>
+          <option value="dec">减小</option>
+          <option value="unchanged">保持不变</option>
+          <option value="eq">等于目标值</option>
+        </select>
+        <button id="rs-refine" type="button" disabled>二次筛选</button>
+      </div>
+    </form>
+    <div id="rs-summary" class="rs-summary" hidden></div>
+    <div id="rs-slave-picker" class="rs-slave-picker" hidden></div>
+    <p id="rs-status" class="muted">仅执行只读 FC01–04 扫描；支持先搜站号勾选目标、本地多维筛选与排序、选中行多类型解码预览，以及导出或导入点表。</p>
+    <div id="rs-error" class="error" role="alert"></div>
+    <div class="field-bar rs-filter-bar">
+      <label>结果筛选
+        <select id="rs-filter">
+          <option value="nonzero" selected>可用且非 0</option>
+          <option value="usable">全部可用</option>
+          <option value="zero">仅全 0</option>
+          <option value="changed">仅变化中</option>
+          <option value="error">仅异常段</option>
+          <option value="all">全部</option>
+        </select>
+      </label>
+      <select id="rs-filter-slave" aria-label="按站号筛选"><option value="">全部站号</option></select>
+      <select id="rs-filter-area" aria-label="按区域筛选">
+        <option value="">全部区域</option>
+        <option value="4x">4x 保持</option>
+        <option value="3x">3x 输入</option>
+        <option value="0x">0x 线圈</option>
+        <option value="1x">1x 离散</option>
+      </select>
+      <input id="rs-min" type="number" step="any" placeholder="最小值" aria-label="数值下限" class="rs-num">
+      <input id="rs-max" type="number" step="any" placeholder="最大值" aria-label="数值上限" class="rs-num">
+      <input id="rs-text" type="search" placeholder="按地址、值、Hex、站号筛选…" aria-label="筛选搜索结果">
+    </div>
+    <div class="field-bar rs-export-bar">
+      <span id="rs-sel-count" class="muted small">0 项</span>
+      <button id="rs-batch-tables" type="button" disabled>批量新建窗口</button>
+      <button id="rs-import-points" type="button" disabled>导入为点表</button>
+      <button id="rs-csv" type="button" class="primary" disabled>导出结果 CSV</button>
+      <button id="rs-md" type="button" disabled>导出报告 MD</button>
+      <button id="rs-json" type="button" disabled>导出快照 JSON</button>
+      <button id="rs-copy" type="button" disabled>复制结果</button>
+    </div>
+    <div id="rs-results" class="field-scroll"></div>
+    <div id="rs-decode-box" class="rs-decode-box" hidden></div>
+  </div>
+</dialog>
+</body>
+</html>

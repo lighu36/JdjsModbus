@@ -1,0 +1,137 @@
+name: package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Check the release version
+        shell: bash
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          grep -F "var version = \"$VERSION\"" cmd/modbus-ai/main.go
+      - name: Install the Windows cross compiler
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          packages=(gcc-mingw-w64-x86-64-win32 zip p7zip-full)
+          if ! sudo apt-get "${apt_options[@]}" install -y "${packages[@]}"; then
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y "${packages[@]}"
+          fi
+      - name: Package Windows x64 (standard and Compat)
+        if: runner.os == 'Linux'
+        run: sh build/windows.sh
+      - name: Package Linux Web x64, ARM64 and LoongArch64
+        if: runner.os == 'Linux'
+        run: sh build/linux-web.sh
+      - name: Package modbus-cli for Windows, macOS and Linux
+        if: runner.os == 'Linux'
+        run: sh build/cli.sh
+      - name: Package macOS Intel and Apple Silicon
+        if: runner.os == 'macOS'
+        run: sh build/macos.sh
+      - name: Upload installers for release verification
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: installers-${{ runner.os }}
+          path: |
+            dist/v${{ inputs.version }}/JdjsModbus-*-Windows-x64.zip
+            dist/v${{ inputs.version }}/JdjsModbus-*-Windows-x64-Compat.zip
+            dist/v${{ inputs.version }}/JdjsModbus-*-macOS-Intel.dmg
+            dist/v${{ inputs.version }}/JdjsModbus-*-macOS-AppleSilicon.dmg
+            dist/v${{ inputs.version }}/JdjsModbus-*-macOS-*.dmg-differences.md
+            dist/v${{ inputs.version }}/JdjsModbus-Web-*-Linux-*.tar.gz
+            dist/v${{ inputs.version }}/JdjsModbus-Web-*-Linux-*.tar.gz-differences.md
+            dist/v${{ inputs.version }}/modbus-cli-*.zip
+            dist/v${{ inputs.version }}/modbus-cli-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  # 每个包都在对应的系统和 CPU 上运行一次（build/smoke.sh），全部通过 package 才算成功，发版才会继续。
+  smoke:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows x64 }
+          - { os: macos-15-intel, name: macOS Intel }
+          - { os: macos-15, name: macOS Apple Silicon }
+          - { os: ubuntu-latest, name: Linux x64 }
+          - { os: ubuntu-24.04-arm, name: Linux ARM64 }
+    name: smoke (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: installers-*
+          path: dist/v${{ inputs.version }}
+          merge-multiple: true
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Run the packages built for this platform
+        shell: bash
+        run: sh build/smoke.sh
+
+  smoke-loong64:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: installers-Linux
+          path: dist
+      - name: Install LoongArch user-mode emulator
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
+      - name: Run packaged Web server under QEMU
+        shell: bash
+        run: |
+          set -eu
+          name="JdjsModbus-Web-$VERSION-Linux-loong64"
+          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          exe="$RUNNER_TEMP/$name/modbus-web"
+          qemu-loongarch64 "$exe" -version | grep -F "$VERSION"
+          qemu-loongarch64 "$exe" -listen 127.0.0.1:18502 -data "$RUNNER_TEMP/web-loong64" >"$RUNNER_TEMP/web-loong64.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 120); do
+            if curl -fsS http://127.0.0.1:18502/ | grep -q '<html'; then exit 0; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          cat "$RUNNER_TEMP/web-loong64.log"
+          exit 1

@@ -1,0 +1,270 @@
+name: cloud-release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the GitHub release only after preparation (do not publish to Gitee)
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: jdjsModbus-cloud-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Prepare and optionally publish in GitHub Actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout the exact triggering main commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
+
+      - name: Verify release commit and create local main branch
+        id: release
+        env:
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          git switch -c main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git branch --show-current)" = "main"
+          version=$(sed -nE 's/^var version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' cmd/modbus-ai/main.go)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Release mode: full" >> "$GITHUB_STEP_SUMMARY"
+          if git show-ref --verify --quiet "refs/tags/v${version}"; then
+            tag_commit=$(git rev-parse "refs/tags/v${version}^{commit}")
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              if [[ "$PUBLISH" == "true" ]]; then
+                echo "::error::Tag v${version} already points to $tag_commit; refusing to move or delete an existing tag. Bump the version for the next release."
+                exit 1
+              else
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "## v${version} tag points to another commit" >> "$GITHUB_STEP_SUMMARY"
+                echo "The version tag points to another commit. Preparation was skipped; update the version for the next release." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          git cat-file -e "$GITHUB_SHA:dist/v${version}/release-${version}-summary.md"
+
+      - name: Set up Go
+        if: ${{ steps.release.outputs.skip != 'true' }}
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Prepare release and verify CI artifacts
+        if: ${{ steps.release.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run ./build/release prepare
+
+      - name: Check release notes, module changes and Windows executable
+        if: steps.release.outputs.skip != 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="$RELEASE_VERSION"
+          prev_tag=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | grep -Fxv "v$V" | head -n 1 || true)
+          test -n "$prev_tag"
+          python3 scripts/check_docs.py
+          python3 scripts/check_release.py "$prev_tag" "dist/v$V/JdjsModbus-$V-Windows-x64.zip" --compat "dist/v$V/JdjsModbus-$V-Windows-x64-Compat.zip"
+
+      - name: Upload release manifest, checksums and notes
+        if: ${{ steps.release.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: v${{ steps.release.outputs.version }}-release-prepared
+          path: |
+            dist/v${{ steps.release.outputs.version }}/release-${{ steps.release.outputs.version }}.md
+            dist/v${{ steps.release.outputs.version }}/release-${{ steps.release.outputs.version }}-assets.json
+            dist/v${{ steps.release.outputs.version }}/*.sha256
+            dist/v${{ steps.release.outputs.version }}/release-${{ steps.release.outputs.version }}.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Configure release tag identity
+        if: ${{ steps.release.outputs.skip != 'true' && steps.release.outputs.publish == 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Publish GitHub release only
+        if: ${{ steps.release.outputs.skip != 'true' && steps.release.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.release.outputs.version }}"
+          tag="v${version}"
+          manifest="dist/v${version}/release-${version}-assets.json"
+          notes="dist/v${version}/release-${version}.md"
+          test -s "$manifest"
+          test -s "$notes"
+
+          commit="$(jq -r '.commit // empty' "$manifest")"
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release manifest commit does not match this workflow commit."
+            exit 1
+          fi
+
+          mapfile -t asset_names < <(jq -r '.assets[].name' "$manifest")
+          if ((${#asset_names[@]} == 0)); then
+            echo "::error::Release manifest contains no assets."
+            exit 1
+          fi
+
+          # Recheck every local file against the prepared manifest before publishing.
+          for name in "${asset_names[@]}"; do
+            file="dist/v${version}/$name"
+            test -f "$file"
+            expected_size="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .size' "$manifest")"
+            expected_sha="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .sha256' "$manifest")"
+            actual_size="$(stat -c '%s' "$file")"
+            actual_sha="$(sha256sum "$file" | awk '{print $1}')"
+            if [[ "$actual_size" != "$expected_size" || "$actual_sha" != "$expected_sha" ]]; then
+              echo "::error::Local asset verification failed: $name"
+              exit 1
+            fi
+          done
+
+          # Create or verify the annotated tag on the exact packaged commit.
+          remote_refs="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" || true)"
+          tag_commit="$(awk -v ref="refs/tags/$tag^{}" '$2 == ref {print $1}' <<< "$remote_refs")"
+          if [[ -z "$tag_commit" ]]; then
+            tag_commit="$(awk -v ref="refs/tags/$tag" '$2 == ref {print $1}' <<< "$remote_refs")"
+          fi
+          if [[ -n "$tag_commit" ]]; then
+            if [[ "$tag_commit" != "$commit" ]]; then
+              echo "::error::Remote tag $tag points to $tag_commit, expected $commit."
+              exit 1
+            fi
+          else
+            git tag -a "$tag" -m "京电建设ModbusAI调试 $version" "$commit"
+            git push origin "refs/tags/$tag"
+          fi
+
+          # Create a draft first; upload and verify every asset before making it public.
+          # The tag lookup can return a nonempty 404 body and omit drafts.
+          # List releases with write access, then use the create response directly.
+          release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -sr --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("multiple releases for tag") else .[0].id // empty end')"
+          if [[ -z "$release_id" ]]; then
+            release_id="$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$tag" -f name="京电建设ModbusAI调试 $version" \
+              -F draft=true -F body=@"$notes" --jq '.id // empty')"
+          fi
+          if [[ -z "$release_id" ]]; then
+            echo "::error::Could not create or find GitHub release $tag."
+            exit 1
+          fi
+
+          existing_body="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.body // ""')"
+          local_body="$(jq -Rs . < "$notes")"
+          remote_body="$(printf '%s' "$existing_body" | jq -Rs .)"
+          if [[ "$remote_body" != "$local_body" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+              -F body=@"$notes" >/dev/null
+          fi
+
+          for name in "${asset_names[@]}"; do
+            file="dist/v${version}/$name"
+            assets_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100")"
+            existing_id="$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0].id // empty' <<< "$assets_json")"
+            if [[ -n "$existing_id" ]]; then
+              expected_size="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .size' "$manifest")"
+              expected_sha="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .sha256' "$manifest")"
+              existing_size="$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0].size' <<< "$assets_json")"
+              existing_sha="$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0].digest // empty' <<< "$assets_json")"
+              if [[ "$existing_size" == "$expected_size" && "$existing_sha" == "sha256:$expected_sha" ]]; then
+                continue
+              fi
+              is_draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.draft')"
+              if [[ "$is_draft" != "true" ]]; then
+                echo "::error::Published release has a mismatched asset: $name"
+                exit 1
+              fi
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$existing_id" >/dev/null
+            fi
+            encoded_name="$(jq -rn --arg n "$name" '$n | @uri')"
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$file" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$encoded_name" >/dev/null
+          done
+
+          # Verify the complete GitHub asset set and GitHub-computed SHA-256 digests.
+          assets_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100")"
+          actual_count="$(jq 'length' <<< "$assets_json")"
+          if [[ "$actual_count" != "${#asset_names[@]}" ]]; then
+            echo "::error::GitHub release has $actual_count assets; expected ${#asset_names[@]}."
+            exit 1
+          fi
+          for name in "${asset_names[@]}"; do
+            expected_size="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .size' "$manifest")"
+            expected_sha="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .sha256' "$manifest")"
+            actual_size="$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0].size // empty' <<< "$assets_json")"
+            actual_sha="$(jq -r --arg name "$name" '[.[] | select(.name == $name)][0].digest // empty' <<< "$assets_json")"
+            if [[ "$actual_size" != "$expected_size" || "$actual_sha" != "sha256:$expected_sha" ]]; then
+              echo "::error::GitHub asset verification failed: $name"
+              exit 1
+            fi
+          done
+
+          is_draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.draft')"
+          if [[ "$is_draft" == "true" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+              -f tag_name="$tag" -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+          fi
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          if [[ "$latest_tag" != "$tag" ]]; then
+            echo "::error::GitHub latest release is $latest_tag, expected $tag."
+            exit 1
+          fi
+
+          {
+            echo "## GitHub Release $tag published"
+            echo ""
+            echo "Gitee was intentionally not published."
+            echo "All release assets were verified against the prepared SHA-256 manifest."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarize prepared release
+        if: ${{ steps.release.outputs.skip != 'true' && steps.release.outputs.publish != 'true' }}
+        shell: bash
+        run: |
+          {
+            echo "## v${{ steps.release.outputs.version }} cloud release prepared"
+            echo ""
+            echo "Release notes, artifact manifest and SHA-256 files were generated in the cloud."
+            echo "Public Tag and GitHub Release were intentionally not created."
+            echo "Gitee was not published by this workflow."
+            echo "To publish GitHub only, manually run this workflow on main with publish=true."
+          } >> "$GITHUB_STEP_SUMMARY"
