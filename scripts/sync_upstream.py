@@ -63,6 +63,9 @@ PROTECTED_PREFIXES = (
 OURS_ON_CONFLICT_PREFIXES = ("internal/update/",)
 
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+# 上游新增 Go 文件可能带上游模块导入路径，合并后统一品牌化
+UPSTREAM_IMPORT_RE = re.compile(r'(?<=["\'])modbus-ai-studio/')
+OUR_MODULE = "jdjsModbus/"
 
 
 def run(cmd, *, cwd=None, input_bytes=None, check=True, capture=True):
@@ -146,6 +149,31 @@ def sanitize_theirs_tree(tmp: Path, theirs_tree: str, ours_tree: str) -> str:
             subprocess.run(["git", "update-index", "--force-remove", path],
                            cwd=tmp, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return subprocess.check_output(["git", "write-tree"], cwd=tmp, env=env, text=True).strip()
+
+
+def brandify_tree(repo: Path, treeish: str) -> str:
+    """把合并结果中新增 Go 源码里残留的上游模块导入路径替换为自有模块路径。"""
+    idx = repo / "brandify.index"
+    env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+    subprocess.run(["git", "read-tree", treeish], cwd=repo, env=env, check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    changed = []
+    for path, (mode, oid) in ls_tree_oids(repo, treeish).items():
+        if not path.endswith(".go"):
+            continue
+        content = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=repo).decode("utf-8", "replace")
+        fixed = UPSTREAM_IMPORT_RE.sub(OUR_MODULE, content)
+        if fixed == content:
+            continue
+        new_oid = subprocess.check_output(
+            ["git", "hash-object", "-w", "--stdin"], cwd=repo, env=env, input=fixed, text=True
+        ).strip()
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"{mode},{new_oid},{path}"],
+                       cwd=repo, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        changed.append(path)
+    if changed:
+        print("BRANDIFY: 修正上游模块导入路径 ->", ", ".join(changed))
+    return subprocess.check_output(["git", "write-tree"], cwd=repo, env=env, text=True).strip()
 
 
 def parse_conflict_files(merge_out: str) -> list[str]:
@@ -276,10 +304,11 @@ def main() -> int:
                 decisions.append((path, n_ours, n_theirs))
             merge_tree = subprocess.check_output(["git", "write-tree"], cwd=tmp, env=env, text=True).strip()
 
+        merge_tree = brandify_tree(tmp, merge_tree)
         new_sha = git_out(["rev-parse", "refs/up/new^{commit}"], cwd=tmp).strip()
         final_commit = git_out(["commit-tree", merge_tree, "-m", "sync-result"], cwd=tmp).strip()
         git(["update-ref", "refs/sync/result", final_commit], cwd=tmp)
-        git(["fetch", "-q", str(tmp), "refs/sync/result:refs/sync/result"], cwd=our_repo)
+        git(["fetch", "-q", "--force", str(tmp), "refs/sync/result:refs/sync/result"], cwd=our_repo)
         final_tree = f"refs/sync/result^{{tree}}"
         ours_tree = git_out(["rev-parse", "HEAD^{tree}"], cwd=our_repo).strip()
         diff_stat = git_out(["diff", "--stat", ours_tree, final_tree], cwd=our_repo).strip()
