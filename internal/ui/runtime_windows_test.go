@@ -9,7 +9,7 @@ import (
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 
-	"modbus-ai-studio/internal/modbus"
+	"jdjsModbus/internal/modbus"
 )
 
 func TestWorkspaceStacksDetailsWhenNarrow(t *testing.T) {
