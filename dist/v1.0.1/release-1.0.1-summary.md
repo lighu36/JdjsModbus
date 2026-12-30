@@ -10,7 +10,7 @@
 ### 品牌与发布
 
 - 显示名：京电建设ModbusAI调试；程序与安装包前缀：JdjsModbus；Go 模块：jdjsModbus；Fyne AppID：com.jdjs.jdjsmodbus.desktop。
-- 更新源为自有 GitHub Releases（`lighu36/JdjsModbus`），安装包命名 `JdjsModbus-1.0.1-...`，下载后请核对发布页 `## SHA-256` 校验段；保留上游 MIT 版权与署名。
+- 更新源为自有 GitHub Releases（`lighu36/JdjsModbus`），安装包命名 `JdjsModbus-1.0.1-...`，下载后请核对发布页自动生成的安装包校验值；保留上游 MIT 版权与署名。
 
 ### 兼容性与升级提示
 
